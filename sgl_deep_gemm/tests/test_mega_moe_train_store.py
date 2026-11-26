@@ -84,16 +84,20 @@ def swigluoai(h1: torch.Tensor, limit: float) -> torch.Tensor:
     return g * torch.sigmoid(SWIGLU_ALPHA * g) * (u + 1.0)
 
 
-def nvfp4_requant(v: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Reference NVFP4 quantization of FP32 rows: (E2M1 index with sign, E4M3 block scales)."""
+def nvfp4_requant(v: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """The kernel's NVFP4 quantization of FP32 rows: E4M3(amax * (1 / 6)), the values times the
+    reciprocal scale, then `cvt.rn.satfinite.e2m1x2`, which keeps the sign of a zero.
+
+    Returns (E2M1 codes with sign bit, E4M3 block scales, the scaled FP32 values)."""
     blocks = v.view(*v.shape[:-1], -1, GRAN_K)
-    sf = (blocks.abs().amax(-1) / 6.0).to(torch.float8_e4m3fn)
-    scaled = blocks / torch.where(sf.float() > 0, sf.float(), torch.ones_like(sf.float())).unsqueeze(-1)
+    sf = (blocks.abs().amax(-1) * (1.0 / 6.0)).to(torch.float8_e4m3fn)
+    sf_inv = torch.where(sf.float() > 0, 1.0 / sf.float(), torch.zeros_like(sf.float()))
+    scaled = blocks * sf_inv.unsqueeze(-1)
     ax = scaled.abs().clamp(max=6.0)
     idx = ((ax > 0.25).int() + (ax >= 0.75).int() + (ax > 1.25).int() + (ax >= 1.75).int() +
            (ax > 2.5).int() + (ax >= 3.5).int() + (ax > 5.0).int())
-    codes = idx + 8 * ((scaled < 0) & (idx != 0)).int()
-    return codes.flatten(-2), sf
+    codes = idx + 8 * torch.signbit(scaled).int()
+    return codes.flatten(-2), sf, scaled.flatten(-2)
 
 
 def all_gather_rows(t: torch.Tensor, rows: int, group) -> list:
@@ -243,12 +247,17 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
         act = store.activation[valid]
         act_err = ((act - act_ref).abs() / act_ref.abs().clamp(min=1e-3)).max()
         assert act_err < 1e-5, f'activation differs from swigluoai(FC1 output): {act_err:.3e}'
-        codes_ref, sf_ref = nvfp4_requant(act * (w[:, None] * 16.0))
+        codes_ref, sf_ref, scaled = nvfp4_requant(act * (w[:, None] * 16.0))
         sf_match = (store.l2_acts_sf[valid].view(torch.float8_e4m3fn).float() == sf_ref.float()).float().mean()
         b = store.l2_acts[valid].long()
         codes = torch.stack((b & 0xF, b >> 4), dim=-1).flatten(-2)
         code_match = (codes == codes_ref).float().mean()
-        assert sf_match > 0.999 and code_match > 0.999, (sf_match.item(), code_match.item())
+        if not (sf_match > 0.999 and code_match > 0.999):
+            bad = (codes != codes_ref).nonzero()[:8]
+            sign_only = ((codes != codes_ref) & ((codes & 7) == (codes_ref & 7))).float().mean()
+            examples = [(scaled[r, c].item(), codes[r, c].item(), codes_ref[r, c].item()) for r, c in bad.tolist()]
+            raise AssertionError(f'FC2 input vs reference: scales {sf_match:.5f}, codes {code_match:.5f} '
+                                 f'(sign-only mismatches {sign_only:.5f}); (scaled, kernel, reference): {examples}')
         dist_print(f' > rank {rank}: FC1 rel-L2 {rel:.2e}, activation max rel {act_err:.2e}, '
                    f'FC2 input scales {sf_match:.5f} / codes {code_match:.5f} equal to the reference')
 
