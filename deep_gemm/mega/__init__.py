@@ -231,6 +231,39 @@ def transform_scales_for_mega_moe(l1_scales: torch.Tensor, l2_scales: torch.Tens
             _transpose_sf_for_utccp(l2_scales))
 
 
+class MegaMoETrainStore:
+    """Per-pool-row values of the routed NVFP4 experts on this (expert) rank, for a backward pass.
+
+    Passing a store to `nvfp4_mega_moe` turns on the training variant of the kernel; the forward
+    result is the same either way. For every logical pool row that holds a real token the kernel
+    writes:
+
+    - `src_metadata` `[num_rows, 4]` int32: source rank, source token, top-k slot, local expert;
+      rows it does not write keep the `-1` fill (padding rows of each expert's last block);
+    - `l1_output` `[num_rows, 2 * intermediate]` BF16: the FC1 output after the per-token and
+      per-expert outer scales, rounded to BF16, before the activation clamp; gate channels first;
+    - `activation` `[num_rows, intermediate]` FP32: the activation before the top-k weight and the
+      FC2 input scale are applied;
+    - `l2_acts` `[num_rows, intermediate / 2]` packed E2M1 (even channel in the low nibble) and
+      `l2_acts_sf` `[num_rows, intermediate / 16]` E4M3: the FC2 input exactly as FC2 read it.
+
+    Pool rows follow each local expert's received tokens, padded to the kernel's `BLOCK_M`, so
+    `num_rows` must cover `sum(align(tokens received by expert e, BLOCK_M))`.
+    """
+
+    def __init__(self, num_rows: int, intermediate_hidden: int, device: torch.device):
+        assert num_rows > 0 and intermediate_hidden % 16 == 0
+        self.num_rows = num_rows
+        self.src_metadata = torch.full((num_rows, 4), -1, dtype=torch.int32, device=device)
+        self.l1_output = torch.empty((num_rows, 2 * intermediate_hidden), dtype=torch.bfloat16, device=device)
+        self.activation = torch.empty((num_rows, intermediate_hidden), dtype=torch.float32, device=device)
+        self.l2_acts = torch.empty((num_rows, intermediate_hidden // 2), dtype=torch.uint8, device=device)
+        self.l2_acts_sf = torch.empty((num_rows, intermediate_hidden // 16), dtype=torch.uint8, device=device)
+
+    def tensors(self) -> Tuple[torch.Tensor, ...]:
+        return self.src_metadata, self.l1_output, self.activation, self.l2_acts, self.l2_acts_sf
+
+
 def _validate_weight_layout(weight_layout, shared_l1_weights, shared_l2_weights):
     if weight_layout not in ('megamoe', 'trtllm'):
         raise ValueError(f'Unsupported MegaMoE weight layout: {weight_layout!r}')
@@ -266,11 +299,14 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
                      l2_alphas: Optional[torch.Tensor] = None,
                      l2_act_scales: Optional[torch.Tensor] = None,
                      weight_layout: str = 'megamoe',
-                     global_num_tokens: Optional[int] = None):
+                     global_num_tokens: Optional[int] = None,
+                     train_store: Optional[MegaMoETrainStore] = None):
     _validate_weight_layout(weight_layout, shared_l1_weights, shared_l2_weights)
     _validate_global_num_tokens(global_num_tokens, sym_buffer.group.size(), sym_buffer.num_max_tokens_per_rank)
     if weight_layout == 'trtllm' and sym_buffer.mma_type != 'nvfp4xnvfp4':
         raise ValueError('TRT-LLM packed weights require NVFP4 MMA')
+    if train_store is not None and (sym_buffer.mma_type != 'nvfp4xnvfp4' or shared_l1_weights is not None):
+        raise ValueError('The training store covers routed NVFP4 experts only')
     if use_x_scales and sym_buffer.mma_type != 'nvfp4xnvfp4':
         raise ValueError(
             '`use_x_scales` is only supported for `nvfp4xnvfp4`; '
@@ -295,7 +331,8 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
         recipe, sym_buffer.mma_type,
         activation, activation_clamp,
         fast_math, use_x_scales, l1_alphas, l2_alphas, l2_act_scales,
-        weight_layout == 'trtllm', global_num_tokens
+        weight_layout == 'trtllm', global_num_tokens,
+        *(train_store.tensors() if train_store is not None else (None,) * 5)
     )
 
 def nvfp4_mega_moe(y: torch.Tensor,
@@ -313,7 +350,8 @@ def nvfp4_mega_moe(y: torch.Tensor,
                    l2_alphas: Optional[torch.Tensor] = None,
                    l2_act_scales: Optional[torch.Tensor] = None,
                    weight_layout: str = 'megamoe',
-                   global_num_tokens: Optional[int] = None):
+                   global_num_tokens: Optional[int] = None,
+                   train_store: Optional[MegaMoETrainStore] = None):
     fp8_fp4_mega_moe(
         y, l1_weights, l2_weights, sym_buffer,
         shared_l1_weights, shared_l2_weights,
@@ -322,7 +360,8 @@ def nvfp4_mega_moe(y: torch.Tensor,
         activation=activation, activation_clamp=activation_clamp,
         fast_math=fast_math, use_x_scales=use_x_scales,
         l1_alphas=l1_alphas, l2_alphas=l2_alphas, l2_act_scales=l2_act_scales,
-        weight_layout=weight_layout, global_num_tokens=global_num_tokens
+        weight_layout=weight_layout, global_num_tokens=global_num_tokens,
+        train_store=train_store
     )
 
 

@@ -295,6 +295,7 @@ def mega_mhc(x, residual, shifted_prev_mix, post_mix, comb_res_mix, fn, mix_scal
 from . import mega
 from .mega import (
     SymmBuffer,
+    MegaMoETrainStore,
     transform_weights_for_mega_moe,
     transform_scales_for_mega_moe,
     fp8_fp4_mega_moe,

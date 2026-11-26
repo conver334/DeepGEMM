@@ -97,7 +97,8 @@ static void sm100_fp8_fp4_mega_moe(
     const MmaKind& mma_kind,
     const bool& use_fp8_combine,
     const bool& use_trtllm_weights = false,
-    const std::optional<int64_t>& global_num_tokens = std::nullopt
+    const std::optional<int64_t>& global_num_tokens = std::nullopt,
+    const std::optional<layout::MegaMoETrainStore>& train_store = std::nullopt
 ) {
     const auto num_ranks = static_cast<int>(sym_buffer_ptrs.size());
     const auto num_experts = num_experts_per_rank * num_ranks;
@@ -116,6 +117,8 @@ static void sm100_fp8_fp4_mega_moe(
         DG_HOST_ASSERT(mma_kind == MmaKind::NVFP4 and num_shared_experts == 0);
         DG_HOST_ASSERT(config.block_n % 128 == 0 and config.block_k % (config.gran_k * 4) == 0);
     }
+    if (train_store.has_value())
+        DG_HOST_ASSERT(mma_kind == MmaKind::NVFP4 and num_shared_experts == 0 and not use_situ);
 
     // Make tensormap
     const bool is_packed_fp4 = mma_kind == MmaKind::NVFP4 or mma_kind == MmaKind::MXFP4;
@@ -272,7 +275,7 @@ static void __instantiate_kernel() {{
         {},
         {},
         {}, {}, {}, {}, {}, {},
-        {}
+        {}{}
     >);
 }};
 )", num_max_tokens_per_rank,
@@ -298,7 +301,9 @@ static void __instantiate_kernel() {{
     (l2_act_scales != nullptr) ? "true" : "false",
     use_fp8_combine ? "true" : "false",
     to_string(l1_weights.scalar_type()),
-    use_trtllm_weights ? "true" : "false"));
+    use_trtllm_weights ? "true" : "false",
+    // The training store is the only trailing argument; without it the instantiation is unchanged
+    train_store.has_value() ? ",\n        true" : ""));
     // Launch
     jit->launch(
         kernel, {
@@ -329,7 +334,8 @@ static void __instantiate_kernel() {{
         tensor_map_shared_l2_acts,
         tensor_map_shared_l2_acts_sf,
         tensor_map_shared_l2_weights,
-        tensor_map_shared_l2_weights_sf);
+        tensor_map_shared_l2_weights_sf,
+        train_store.value_or(layout::MegaMoETrainStore{}));
 }
 
 } // namespace deep_gemm

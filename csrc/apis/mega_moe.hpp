@@ -204,7 +204,12 @@ static void fp8_fp4_mega_moe(
     const std::optional<torch::Tensor>& l2_alphas,
     const std::optional<torch::Tensor>& l2_act_scales,
     const bool& use_trtllm_weights = false,
-    const std::optional<int64_t>& global_num_tokens = std::nullopt
+    const std::optional<int64_t>& global_num_tokens = std::nullopt,
+    const std::optional<torch::Tensor>& train_src_metadata = std::nullopt,
+    const std::optional<torch::Tensor>& train_l1_output = std::nullopt,
+    const std::optional<torch::Tensor>& train_activation = std::nullopt,
+    const std::optional<torch::Tensor>& train_l2_acts = std::nullopt,
+    const std::optional<torch::Tensor>& train_l2_acts_sf = std::nullopt
 ) {
     const auto [l1_weights, l1_weights_sf] = l1_weights_tuple;
     const auto [l2_weights, l2_weights_sf] = l2_weights_tuple;
@@ -340,6 +345,36 @@ static void fp8_fp4_mega_moe(
         DG_HOST_ASSERT(l2_act_scales->size(0) == num_experts_per_rank);
     }
 
+    // Training store: all five tensors or none, one row per logical pool row
+    std::optional<layout::MegaMoETrainStore> train_store;
+    const int num_train_tensors = train_src_metadata.has_value() + train_l1_output.has_value() +
+                                  train_activation.has_value() + train_l2_acts.has_value() +
+                                  train_l2_acts_sf.has_value();
+    DG_HOST_ASSERT(num_train_tensors == 0 or num_train_tensors == 5);
+    if (num_train_tensors == 5) {
+        DG_HOST_ASSERT(mma_kind == MmaKind::NVFP4 and not shared_l1_weights_tuple_opt.has_value());
+        DG_HOST_ASSERT(activation != "situ");
+        const auto num_rows = train_src_metadata->size(0);
+        const auto check = [&](const torch::Tensor& t, const torch::ScalarType& dtype, const int64_t& width) {
+            DG_HOST_ASSERT(t.is_cuda() and t.device() == y.device() and t.is_contiguous());
+            DG_HOST_ASSERT(t.scalar_type() == dtype and t.dim() == 2);
+            DG_HOST_ASSERT(t.size(0) == num_rows and t.size(1) == width);
+        };
+        check(train_src_metadata.value(), torch::kInt, 4);
+        check(train_l1_output.value(), torch::kBFloat16, 2 * intermediate_hidden);
+        check(train_activation.value(), torch::kFloat, intermediate_hidden);
+        check(train_l2_acts.value(), torch::kByte, intermediate_hidden / 2);
+        check(train_l2_acts_sf.value(), torch::kByte, intermediate_hidden / 16);
+        DG_HOST_ASSERT(num_rows <= std::numeric_limits<uint32_t>::max());
+        train_store = layout::MegaMoETrainStore{
+            static_cast<uint32_t*>(train_src_metadata->data_ptr()),
+            train_l1_output->data_ptr(),
+            train_activation->data_ptr<float>(),
+            static_cast<uint8_t*>(train_l2_acts->data_ptr()),
+            static_cast<uint8_t*>(train_l2_acts_sf->data_ptr()),
+            static_cast<uint32_t>(num_rows)};
+    }
+
     // Already registered tensors
     const auto [x, x_sf, topk_idx, topk_weights,
                 shared_l1_acts, shared_l1_acts_sf, shared_l2_acts, shared_l2_acts_sf,
@@ -373,7 +408,8 @@ static void fp8_fp4_mega_moe(
                                l2_act_scales.has_value()
                                    ? l2_act_scales->const_data_ptr<float>() : nullptr,
                                mma_kind,
-                               use_fp8_combine, use_trtllm_weights, global_num_tokens);
+                               use_fp8_combine, use_trtllm_weights, global_num_tokens,
+                               train_store);
     } else {
         DG_HOST_UNREACHABLE("Unsupported architecture");
     }

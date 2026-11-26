@@ -51,6 +51,24 @@ struct TokenSrcMetadata {
         rank_idx(rank_idx), token_idx(token_idx), topk_idx(topk_idx) {}
 };
 
+// Optional training store of the routed NVFP4 path: per logical pool row of this (expert) rank,
+// the values the backward needs, as the kernel computed them. Rows are written only for real
+// tokens, so callers prefill `src_metadata` to tell padding rows apart.
+struct MegaMoETrainStore {
+    // [num_rows, 4]: source rank, source token, top-k slot, local expert
+    uint32_t* src_metadata;
+    // [num_rows, 2 * intermediate]: FC1 output after the outer scales, rounded to BF16, before
+    // the clamp; gate channels then up channels
+    void* l1_output;
+    // [num_rows, intermediate]: FP32 activation before the top-k weight and FC2 input scale
+    float* activation;
+    // [num_rows, intermediate / 2] packed E2M1 and [num_rows, intermediate / 16] E4M3: the FC2
+    // input as FC2 read it
+    uint8_t* l2_acts;
+    uint8_t* l2_acts_sf;
+    uint32_t num_rows;
+};
+
 struct alignas(128) MegaMoESignals {
     static constexpr uint32_t kNumMaxGridSyncCounters = 4;
     static constexpr uint32_t kNumMaxExperts = 2048;

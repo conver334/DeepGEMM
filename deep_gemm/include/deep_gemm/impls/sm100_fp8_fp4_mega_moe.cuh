@@ -49,6 +49,8 @@ template <
     bool kUseFp8Combine,
     typename weight_dtype_t,
     bool kUseTrtllmWeights = false,
+    // Training only: also write the backward's per-pool-row values to `train_store`
+    bool kWithTrainStore = false,
     bool kHasShared = (kNumSharedExperts > 0),
     uint32_t L1_SHAPE_N = kIntermediateHidden * 2,
     uint32_t L1_SHAPE_K = kHidden,
@@ -91,7 +93,8 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                             const __grid_constant__ cute::TmaDescriptor tensor_map_shared_l2_acts,
                             const __grid_constant__ cute::TmaDescriptor tensor_map_shared_l2_acts_sf,
                             const __grid_constant__ cute::TmaDescriptor tensor_map_shared_l2_weights,
-                            const __grid_constant__ cute::TmaDescriptor tensor_map_shared_l2_weights_sf) {
+                            const __grid_constant__ cute::TmaDescriptor tensor_map_shared_l2_weights_sf,
+                            const layout::MegaMoETrainStore train_store) {
 #if (defined(__CUDA_ARCH__) and (__CUDA_ARCH__ >= 1000)) or defined(__CLION_IDE__)
     using Barrier = cutlass::arch::ClusterTransactionBarrier;
     using Allocator = cute::TMEM::Allocator2Sm;
@@ -104,6 +107,9 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
     DG_STATIC_ASSERT(not kUseTrtllmWeights or
                      (kMmaKind == MmaKind::NVFP4 and kNumSharedExperts == 0),
                      "TRT weight layout requires routed NVFP4 experts");
+    DG_STATIC_ASSERT(not kWithTrainStore or
+                     (kMmaKind == MmaKind::NVFP4 and kNumSharedExperts == 0 and not kUseSitu),
+                     "The training store covers routed NVFP4 experts with SwiGLU activations");
 
     // Thread indices
     const bool is_leader_cta = cute::block_rank_in_cluster() == 0;
@@ -696,6 +702,12 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                     // Write source metadata for combine write-back (logical pool token)
                     *workspace.get_token_src_metadata_ptr(pool_token_idx) =
                         {current_rank_in_expert_idx, src_token_idx, src_topk_idx};
+                    if constexpr (kWithTrainStore) {
+                        DG_TRAP_ONLY_DEVICE_ASSERT(pool_token_idx < train_store.num_rows);
+                        reinterpret_cast<uint4*>(train_store.src_metadata)[pool_token_idx] = make_uint4(
+                            current_rank_in_expert_idx, src_token_idx, src_topk_idx,
+                            static_cast<uint32_t>(current_expert_idx));
+                    }
 
                     cute::tma_store_arrive();
                     ptx::tma_store_wait<0>();
@@ -706,6 +718,12 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                     // Write source metadata for combine write-back (logical pool token)
                     *workspace.get_token_src_metadata_ptr(pool_token_idx) =
                         {current_rank_in_expert_idx, src_token_idx, src_topk_idx};
+                    if constexpr (kWithTrainStore) {
+                        DG_TRAP_ONLY_DEVICE_ASSERT(pool_token_idx < train_store.num_rows);
+                        reinterpret_cast<uint4*>(train_store.src_metadata)[pool_token_idx] = make_uint4(
+                            current_rank_in_expert_idx, src_token_idx, src_topk_idx,
+                            static_cast<uint32_t>(current_expert_idx));
+                    }
 
                     // Complete last chunk's store
                     issue_and_wait_pull_store(kNumChunks - 1);
@@ -1275,6 +1293,9 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                         // TRT keeps `row ^ 8`, so up precedes gate
                         constexpr uint32_t kGateSlot = kUseTrtllmWeights ? 1u : 0u;
                         constexpr uint32_t kUpSlot = 1u - kGateSlot;
+                        // Training store: this thread's two tokens (x, y) at channels (c, c + 1)
+                        [[maybe_unused]] __nv_bfloat162 train_gate[2], train_up[2];
+                        [[maybe_unused]] float2 train_act[2];
                         #pragma unroll
                         for (uint32_t k = 0; k < 2; ++ k) {
                             if constexpr (kUseXScales or kWithL1Alphas) {
@@ -1283,6 +1304,10 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                             }
                             auto bf16_gate = __float22bfloat162_rn(fp32_values[k * 2 + kGateSlot]);
                             auto bf16_up =   __float22bfloat162_rn(fp32_values[k * 2 + kUpSlot]);
+                            if constexpr (kWithTrainStore) {
+                                train_gate[k] = bf16_gate;
+                                train_up[k] = bf16_up;
+                            }
 
                             // Clamp (SwiGLU-with-limit only; SiTU soft-clips below)
                             if constexpr (not kUseSitu and kActivationClamp != cute::numeric_limits<float>::infinity()) {
@@ -1317,7 +1342,35 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                                 if constexpr (kIsOAISwiGLU)
                                     up = __fadd2_rn(up, {1.0f, 1.0f});
                             }
-                            activation_values[i][k] = __fmul2_rn(__fmul2_rn(gate, up), weights);
+                            if constexpr (kWithTrainStore) {
+                                train_act[k] = __fmul2_rn(gate, up);
+                                activation_values[i][k] = __fmul2_rn(train_act[k], weights);
+                            } else {
+                                activation_values[i][k] = __fmul2_rn(__fmul2_rn(gate, up), weights);
+                            }
+                        }
+
+                        if constexpr (kWithTrainStore) {
+                            // Tokens m, m + 1 of the block; channels c, c + 1 (k = 0, 1)
+                            const uint32_t m = epilogue_wg_idx * WG_BLOCK_M + j * ATOM_M + (lane_idx % 4) * 2;
+                            const uint32_t c = n_block_idx * L1_OUT_BLOCK_N + warp_idx_in_wg * 16 + (lane_idx / 4) * 2;
+                            #pragma unroll
+                            for (uint32_t t = 0; t < 2; ++ t) {
+                                if (m + t < valid_m) {
+                                    const uint64_t row = pool_m_idx + m + t;
+                                    const auto l1_row = static_cast<__nv_bfloat16*>(train_store.l1_output) +
+                                                        row * (2 * kIntermediateHidden);
+                                    *reinterpret_cast<__nv_bfloat162*>(l1_row + c) = t == 0 ?
+                                        __halves2bfloat162(train_gate[0].x, train_gate[1].x) :
+                                        __halves2bfloat162(train_gate[0].y, train_gate[1].y);
+                                    *reinterpret_cast<__nv_bfloat162*>(l1_row + kIntermediateHidden + c) = t == 0 ?
+                                        __halves2bfloat162(train_up[0].x, train_up[1].x) :
+                                        __halves2bfloat162(train_up[0].y, train_up[1].y);
+                                    *reinterpret_cast<float2*>(train_store.activation + row * kIntermediateHidden + c) =
+                                        t == 0 ? make_float2(train_act[0].x, train_act[1].x) :
+                                                 make_float2(train_act[0].y, train_act[1].y);
+                                }
+                            }
                         }
 
                         // Amax reduction (thread-level)
@@ -1387,6 +1440,19 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                                 smem_base[row * L1_OUT_BLOCK_N_BYTES + swizzled_byte] =
                                     static_cast<uint8_t>(packed >> (t * 8));
                             }
+                            if constexpr (kWithTrainStore) {
+                                const uint32_t m = epilogue_wg_idx * WG_BLOCK_M + s * STORE_BLOCK_M + i * ATOM_M +
+                                                   (lane_idx % 4) * 2;
+                                const uint32_t byte_idx = n_block_idx * L1_OUT_BLOCK_N_BYTES + byte_in_row;
+                                #pragma unroll
+                                for (uint32_t t = 0; t < 2; ++ t) {
+                                    if (m + t < valid_m) {
+                                        train_store.l2_acts[static_cast<uint64_t>(pool_m_idx + m + t) *
+                                                            (kIntermediateHidden / 2) + byte_idx] =
+                                            static_cast<uint8_t>(packed >> (t * 8));
+                                    }
+                                }
+                            }
                         } else {
                             const auto fp8x4_values = __nv_fp8x4_e4m3(make_float4(first.x, first.y, second.x, second.y));
 
@@ -1427,6 +1493,17 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                             sf_base_ptr[sf_addr] = static_cast<uint8_t>(sf_bits.x);
                             sf_base_ptr[sf_addr + 4 * static_cast<uint32_t>(sizeof(uint32_t))] =
                                 static_cast<uint8_t>(sf_bits.y);
+                            if constexpr (kWithTrainStore) {
+                                // Row-major [row, intermediate / 16] for the training store
+                                const uint32_t m = token_base_idx + lane_idx * 2;
+                                const auto sf_row = train_store.l2_acts_sf + k_idx;
+                                if (m < valid_m)
+                                    sf_row[static_cast<uint64_t>(pool_m_idx + m) * (kIntermediateHidden / 16)] =
+                                        static_cast<uint8_t>(sf_bits.x);
+                                if (m + 1 < valid_m)
+                                    sf_row[static_cast<uint64_t>(pool_m_idx + m + 1) * (kIntermediateHidden / 16)] =
+                                        static_cast<uint8_t>(sf_bits.y);
+                            }
                         }
                         __syncwarp();
                     }
