@@ -177,10 +177,11 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     num_rows = max(int(padded.sum()), 1)
 
     y_ref = run()
+    assert torch.equal(run(), y_ref), 'MegaMoE output is not repeatable'
     store = deep_gemm.MegaMoETrainStore(num_rows, inter, torch.device('cuda'))
+    # Last call before the buffer checks below: the dispatch may order a pool differently per call.
     y_train = run(store)
     assert torch.equal(y_train, y_ref), 'the training store changed the MegaMoE output'
-    assert torch.equal(run(), y_ref), 'MegaMoE output is not repeatable'
 
     # Source metadata: every routed (rank, token, slot) exactly once, in its expert's rows.
     meta = store.src_metadata
